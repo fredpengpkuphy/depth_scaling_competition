@@ -44,14 +44,14 @@ class Attention(nn.Module):
         a, b = x[..., 0::2], x[..., 1::2]
         return torch.stack((a*cos-b*sin, a*sin+b*cos), -1).flatten(-2)
 
-    def forward(self, x):
+    def forward(self, x, mask=None):
         B, T, D = x.shape
         H = self.config.n_heads
         q, k, v = [layer(x).view(B, T, H, D//H).transpose(1, 2)
                    for layer in (self.q, self.k, self.v)]
         if self.config.rope:
             q, k = self.rotate(q), self.rotate(k)
-        z = F.scaled_dot_product_attention(q, k, v, is_causal=True,
+        z = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=mask is None,
             dropout_p=self.config.dropout if self.training else 0.0)
         return self.out(z.transpose(1, 2).contiguous().view(B, T, D))
 
@@ -69,9 +69,21 @@ class Block(nn.Module):
         projection.residual_projection = True
         self.mlp = nn.Sequential(*layers, projection, nn.Dropout(c.dropout))
 
-    def forward(self, x):
-        x = x + self.attn(self.ln_attn(x))
+    def forward(self, x, mask=None):
+        x = x + self.attn(self.ln_attn(x), mask)
         return x + self.mlp(self.ln_mlp(x))
+
+
+def initialize_weights(model, config):
+    """共享 GPT-2 残差初始化；主实验默认方差与原实现相同。"""
+    for module in model.modules():
+        if isinstance(module, (nn.Linear, nn.Embedding)):
+            std = config.d_model ** -0.5
+            if getattr(module, "residual_projection", False):
+                std *= (2 * config.n_layers) ** -0.5
+            nn.init.normal_(module.weight, std=std)
+            if getattr(module, "bias", None) is not None:
+                nn.init.zeros_(module.bias)
 
 
 class Transformer(nn.Module):
@@ -90,14 +102,7 @@ class Transformer(nn.Module):
         self.blocks = nn.ModuleList([Block(c) for _ in range(c.n_layers)])
         self.norm = nn.LayerNorm(c.d_model, eps=c.norm_eps, elementwise_affine=c.norm_affine) if c.final_norm else nn.Identity()
         self.readout = nn.Linear(c.d_model, self.vocab_size, bias=False)
-        for module in self.modules():
-            if isinstance(module, (nn.Linear, nn.Embedding)):
-                std = c.d_model ** -0.5
-                if getattr(module, "residual_projection", False):
-                    std *= (2*c.n_layers) ** -0.5
-                nn.init.normal_(module.weight, std=std)
-                if getattr(module, "bias", None) is not None:
-                    nn.init.zeros_(module.bias)
+        initialize_weights(self, c)
 
     def forward(self, tokens, targets=None, training_mode="autoregressive"):
         """返回完整 logits；CE 可选所有位置或仅最后位置（固定长度训练）。"""

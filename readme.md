@@ -11,7 +11,7 @@
 - `train.py`：超参集中在开头的 `DATA`、`MODEL`、`TrainConfig`，命令行可覆盖。
 - `run_experiments.sh`：单 GPU、单 seed、多 K 顺序训练；重复执行时自动从 `latest.pt` 续训。
 - `bayes.py`、`check_bayes.py`：四种参考 policy、CE/KL，以及参考 level 的数值验证。
-- `linear_regression.py` 保留为空。
+- `linear_regression.py`、`model_regression.py`、`train_regression.py`：固定有限输入/任务池的向量回归 ICL，见下文。
 
 ## 主实验
 
@@ -85,3 +85,25 @@ CSV 的 `train_ce` 是更新前当前 batch 的 loss，`in_pool/fresh_DT` 是更
 | 2-Mem | 1.9440 | 2.4838 |
 
 与Figure A1/2a的图上近似读数一致，非作者原始数值逐点复现。模型与作者同权重对照：参数均为91,392，前向和梯度一致至浮点误差；不同seed轨迹不要求逐步一致。已检查多K的初始模型/OOD一致、任务池嵌套，以及短训练中CUDA中断续训的逐权重一致性。
+
+## 向量线性回归 ICL
+
+仅参考 `Emergent inverse depth scaling from nonlinearity in attention.pdf` 的公式(1)–(4)，去掉旋转 O，标签扩展为 `y=B.T @ x`，x/y 均为 d 维、B 为 d×d。模型继续使用现有的 attention/MLP blocks，不使用该论文的双 stream 架构。
+
+超参在 `train_regression.py` 开头：
+
+- `DATA`：默认 d=32、C=1000 个固定 x、K=128 个固定 B、N=64 个有标签 context、q=1 个 query。每个序列选一个 B，再从 x 池无放回抽 N+q 个不同输入，要求 N+q≤C。
+- `lambda_j=x_scale*j**(-a)`；B 的每列独立，协方差 `omega_j=beta_scale/d*j**(-b)`。默认 a=b=0、x_scale=beta_scale=1，因此每个输出分量的总体方差为1；改变指数后不额外归一化。`x_seed`、`beta_seed` 是独立随机流，训练池在启动时生成并固定。
+- `MODEL`：默认宽度64、两层单头、MLP宽度256。d/q 统一取 DATA 的值。输入 `[x,y]` 经一个 `2d→D` 线性层进入同一个 residual stream，最后由 `D→d` 输出 query 预测。
+- context 之间**双向可见并逐层更新**，context 不能看 query；各 query 只能看全部 context 和自身，彼此不可见。query 的输入标签始终为0，真实标签只进入 loss。
+- 只对最后 q 个 query 计算标准 MSE，平均 batch×q×d，不使用 autoregressive loss、Markov 转移或 BOS。
+- `TRAIN`：优化器沿用主实验；每10步写 CSV、每100步打印 in/OOD MSE；默认不保存checkpoint。OOD固定同一个 x 池，只换独立新 B，并在整个训练期间重复使用固定评估数据。`eval_seed` 应与 `beta_seed` 不同。
+
+在本目录的 PowerShell 中执行：
+
+```powershell
+& "C:\Users\11402\miniconda3\python.exe" .\train_regression.py --steps 100000 --output runs/regression_K128
+# 可通过 --a 1 --b 0.5 --q 4 --n-layers 4 等修改配置。
+```
+
+每个实验保存 `config.json`、`loss.csv`、`completed.json`；CSV列为 `step,train_mse,in_pool,fresh_B,elapsed_seconds`。需要checkpoint时加 `--save-checkpoints`，每1000步保存；续训加 `--resume`。固定池可按保存的配置和种子重新生成。不同配置使用新输出目录。
