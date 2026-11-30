@@ -29,6 +29,8 @@ class Attention(nn.Module):
     def __init__(self, c):
         super().__init__()
         self.config = c
+        self.record_bos = False      # 仅评估时启用；记录 softmax 后、dropout 前的权重
+        self.bos_attention = None   # (batch, head, position)，排除 BOS 自身
         self.q = nn.Linear(c.d_model, c.d_model, bias=c.bias)
         self.k = nn.Linear(c.d_model, c.d_model, bias=c.bias)
         self.v = nn.Linear(c.d_model, c.d_model, bias=c.bias)
@@ -51,6 +53,17 @@ class Attention(nn.Module):
                    for layer in (self.q, self.k, self.v)]
         if self.config.rope:
             q, k = self.rotate(q), self.rotate(k)
+        if self.record_bos:
+            with torch.no_grad():
+                scores = (q.float() @ k.float().transpose(-1, -2)) / (D//H)**.5
+                if mask is None:
+                    causal = torch.ones(T, T, device=x.device, dtype=torch.bool).tril()
+                    scores.masked_fill_(~causal, float("-inf"))
+                elif mask.dtype == torch.bool:
+                    scores.masked_fill_(~mask, float("-inf"))
+                else:
+                    scores += mask
+                self.bos_attention = scores.softmax(-1)[..., 1:, 0].contiguous()
         z = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=mask is None,
             dropout_p=self.config.dropout if self.training else 0.0)
         return self.out(z.transpose(1, 2).contiguous().view(B, T, D))

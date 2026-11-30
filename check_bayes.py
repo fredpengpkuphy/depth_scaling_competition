@@ -1,5 +1,5 @@
 """直接运行：采样 Markov 数据，核对 Figure A1 的 K/N 扫描与 loss level。"""
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 from pathlib import Path
 import argparse
 import csv
@@ -8,12 +8,13 @@ import math
 import torch
 from bayes import BayesConfig, BayesPredictors, cross_entropy, entropy_levels, policy_kl
 from data_sample import DataConfig, MarkovSampler
-from markov_chain import sample_transition_matrix, stationary_distribution, sample_sequences
+from markov_tensor import sample_transition_tensor, stationary_context, sample_sequences
 
 
 @dataclass
 class CheckConfig:
     C: int = 10
+    p: int = 1                 # --p 2 可检查六种参考算法
     alpha: float = 1.0
     seeds: int = 8             # 与 Figure A1 相同，误差条按独立任务集合计算
     sequences: int = 1024      # 每个任务集合的 Monte Carlo 序列数
@@ -62,7 +63,7 @@ def check_formulas():
 
 @torch.no_grad()
 def measure(pool, N, mode, c, fresh=False):
-    sampler = MarkovSampler(DataConfig(C=c.C, K=None, alpha=c.alpha))
+    sampler = MarkovSampler(DataConfig(C=c.C, p=c.p, K=None, alpha=c.alpha))
     sampler.pool = pool
     predictor = BayesPredictors(pool, BayesConfig(alpha=c.alpha))
     sampler.stationary = predictor.pi
@@ -72,7 +73,7 @@ def measure(pool, N, mode, c, fresh=False):
         if fresh:
             # 新核仅用于生成/评估；Mem 的 predictor 始终只持有训练池。
             tasks = sampler.draw_kernels(B)
-            seq = sample_sequences(tasks, N + 1, stationary_distribution(tasks))
+            seq = sample_sequences(tasks, N + 1, stationary_context(tasks))
             x, y = seq[:, :-1], seq[:, 1:]
             for name, value in entropy_levels(tasks).items():
                 total[name] = total.get(name, 0.) + value * B / c.sequences
@@ -84,15 +85,19 @@ def measure(pool, N, mode, c, fresh=False):
     return total if fresh else {**total, **entropy_levels(pool)}
 
 
-def main(ood=False):
-    c = CONFIG
+def main(ood=False, p=None):
+    c = replace(CONFIG, p=CONFIG.p if p is None else p)
+    if c.p < 1:
+        raise ValueError("p must be positive")
+    if c.p > 1:
+        c.output = c.output / f"p{c.p}"
     torch.set_num_threads(c.threads)
     check_formulas()
     rows = []
     for seed in range(c.seeds):
         torch.manual_seed(seed)
         # 嵌套任务集合，与论文的 K 扫描一致。
-        pool = sample_transition_matrix(c.C, c.alpha, max(*c.K_values, c.fixed_K))
+        pool = sample_transition_tensor(c.C, c.p, c.alpha, max(*c.K_values, c.fixed_K))
         for axis, values in (("K", c.K_values), ("N", c.N_values)):
             for value in values:
                 K, N = (value, c.fixed_N) if axis == "K" else (c.fixed_K, value)
@@ -114,7 +119,9 @@ def main(ood=False):
     for axis, values in (("K", c.K_values), ("N", c.N_values)):
         for value in values:
             group = [r for r in rows if r["axis"] == axis and r["value"] == value]
-            for name in ("1-Gen", "2-Gen", "1-Mem", "2-Mem", "oracle", "1-Gen_limit"):
+            names = ([f"{r}-{kind}" for kind in ("Gen", "Mem") for r in range(1, c.p+2)]
+                     + ["oracle"] + [f"{r}-Gen_limit" for r in range(1, c.p+2)])
+            for name in names:
                 v = torch.tensor([r[name] for r in group], dtype=torch.float64)
                 summary.append(dict(axis=axis, value=value, predictor=name, mean=v.mean().item(),
                     se=v.std().item()/math.sqrt(len(v)) if len(v) > 1 else 0.))
@@ -137,7 +144,9 @@ def plot(summary, c, ood=False):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     fig, axes = plt.subplots(1, 2, figsize=(10, 4), sharey=True)
-    colors = {"1-Gen": "tab:green", "2-Gen": "tab:blue", "1-Mem": "tab:orange", "2-Mem": "tab:red"}
+    palette = plt.get_cmap("tab20")
+    names = [f"{r}-{kind}" for kind in ("Gen", "Mem") for r in range(1, c.p+2)]
+    colors = {name: palette(i % 20) for i, name in enumerate(names)}
     for ax, axis in zip(axes, ("K", "N")):
         for name, color in colors.items():
             group = [r for r in summary if r["axis"] == axis and r["predictor"] == name]
@@ -161,4 +170,6 @@ def plot(summary, c, ood=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ood", action="store_true", help="Evaluate fresh D_T tasks; Mem uses training pool")
-    main(ood=parser.parse_args().ood)
+    parser.add_argument("--p", type=int, default=CONFIG.p, help="Markov order")
+    args = parser.parse_args()
+    main(ood=args.ood, p=args.p)

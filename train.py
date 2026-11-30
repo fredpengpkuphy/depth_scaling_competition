@@ -36,7 +36,9 @@ class TrainConfig:
     eval_ood_sequences: int = 2048
     eval_batch_size: int = 128
     eval_every: int = 10           # 评估并写入 CSV 的步数间隔
-    print_every: int = 100         # 只打印 in/OOD loss
+    print_every: int = 100         # in/OOD loss；BOS监测时附各层平均注意力
+    record_bos_attention: bool = True  # 仅 BOS 实验生效，记录所有层/head/非BOS位置
+    bos_attention_every: int = 100     # 注意力 CSV 间隔，须为 eval_every 的整数倍
     save_checkpoints: bool = False # 默认不保存任何模型文件
     save_every: int = 1000         # 开启保存后，每1000步保留一份 checkpoint
     threads: int = 4
@@ -92,19 +94,35 @@ def make_data(data, args):
 
 
 @torch.no_grad()
-def evaluate(model, datasets, batch_size, training_mode="autoregressive"):
+def evaluate(model, datasets, batch_size, training_mode="autoregressive", bos_attention=None):
     """固定评估集，分批计算加权 CE，不改变模型或训练随机流。"""
     was_training = model.training
     model.eval()
     device = next(model.parameters()).device
     losses = {}
-    for name, (x, y) in datasets.items():
-        total = 0.
-        for start in range(0, len(x), batch_size):
-            xb, yb = x[start:start+batch_size].to(device), y[start:start+batch_size].to(device)
-            total += model(xb, yb, training_mode=training_mode)[1].item() * len(xb)
-        losses[name] = total / len(x)
-    model.train(was_training)
+    attention = [block.attn for block in model.blocks]
+    previous = [layer.record_bos for layer in attention]
+    try:
+        for layer in attention:
+            layer.record_bos = bos_attention is not None
+        for name, (x, y) in datasets.items():
+            if bos_attention is not None and (not model.config.bos_token or
+                                               x.shape[1] < 2 or not (x[:, 0] == model.config.C).all()):
+                raise ValueError("BOS monitoring requires BOS at position 0 and at least one later position")
+            total, weights = 0., None
+            for start in range(0, len(x), batch_size):
+                xb, yb = x[start:start+batch_size].to(device), y[start:start+batch_size].to(device)
+                total += model(xb, yb, training_mode=training_mode)[1].item() * len(xb)
+                if bos_attention is not None:
+                    batch = torch.stack([layer.bos_attention.double().sum(0).cpu() for layer in attention])
+                    weights = batch if weights is None else weights + batch
+            losses[name] = total / len(x)
+            if bos_attention is not None:
+                bos_attention[name] = weights / len(x)  # (layer,head,N-1)，按序列平均
+    finally:
+        for layer, enabled in zip(attention, previous):
+            layer.record_bos, layer.bos_attention = enabled, None
+        model.train(was_training)
     return losses
 
 
@@ -115,6 +133,10 @@ def main():
         raise ValueError("Training/evaluation counts must be positive")
     if a.K is not None and a.K > a.pool_size:
         raise ValueError("pool_size must be >= K")
+    monitor_bos = a.bos_token and a.record_bos_attention
+    if monitor_bos and (a.sequence_length < 2 or a.bos_attention_every < 1 or
+                        a.bos_attention_every % a.eval_every):
+        raise ValueError("BOS monitoring needs N>=2 and bos_attention_every divisible by eval_every")
     torch.set_num_threads(a.threads)
     if a.output.exists() and any(a.output.iterdir()) and not a.resume:
         raise FileExistsError("Output is not empty; use --resume or a new --output")
@@ -126,7 +148,8 @@ def main():
     restored = torch.load(latest, map_location="cpu", weights_only=False) if a.resume else None
     if restored:
         for name, value in vars(a).items():
-            if name not in ("resume", "device", "output", "print_every", "eval_every", "save_every", "save_checkpoints") and restored["args"][name] != value:
+            if name not in ("resume", "device", "output", "print_every", "eval_every", "save_every", "save_checkpoints",
+                            "record_bos_attention", "bos_attention_every") and restored["args"][name] != value:
                 raise ValueError(f"Cannot change {name} while resuming")
     data, config = config_from_args(DataConfig, a), config_from_args(ModelConfig, a)
     sampler, datasets = make_data(data, a)
@@ -161,18 +184,43 @@ def main():
         writer = csv.DictWriter(f, fieldnames=columns)
         writer.writeheader()
         writer.writerows(rows)
+    bos_path = a.output / "bos_attention.csv"
+    if monitor_bos:
+        columns = ["step", "split", "layer", "head", "mean"] + [f"pos_{i}" for i in range(1, a.sequence_length)]
+        rows = []
+        if restored and bos_path.exists():
+            with bos_path.open(newline="", encoding="utf-8") as f:
+                rows = [r for r in csv.DictReader(f) if int(r["step"]) <= start]
+        with bos_path.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=columns)
+            writer.writeheader()
+            writer.writerows(rows)
     clock = time.perf_counter()
 
-    def show(step, metrics):
-        print(f"Step {step:>7} | in: {metrics['in_pool']:.6f} | ood: {metrics['fresh_DT']:.6f}", flush=True)
+    def show(step, metrics, attention=None):
+        message = f"Step {step:>7} | in: {metrics['in_pool']:.6f} | ood: {metrics['fresh_DT']:.6f}"
+        if attention:
+            for split, label in (("in_pool", "in"), ("fresh_DT", "ood")):
+                values = attention[split].mean((1, 2)).tolist()
+                message += f" | BOS {label}: [" + ", ".join(f"{v:.4f}" for v in values) + "]"
+        print(message, flush=True)
 
     def record(step, train_loss):
-        metrics = evaluate(model, datasets, a.eval_batch_size, a.training_mode)
+        attention = {} if monitor_bos and (step in (0, a.steps) or step % a.bos_attention_every == 0) else None
+        metrics = evaluate(model, datasets, a.eval_batch_size, a.training_mode, attention)
         seconds = elapsed + time.perf_counter()-clock
         if step == 0 or step == a.steps or step % a.print_every == 0:
-            show(step, metrics)
+            show(step, metrics, attention)
         with loss_path.open("a", newline="", encoding="utf-8") as f:
             csv.writer(f).writerow([step, train_loss, metrics["in_pool"], metrics["fresh_DT"], seconds])
+        if attention:
+            with bos_path.open("a", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                for split, weights in attention.items():
+                    for layer, heads in enumerate(weights, 1):
+                        for head, values in enumerate(heads, 1):
+                            writer.writerow([step, split, layer, head, f"{values.mean():.8g}",
+                                             *[f"{v:.8g}" for v in values.tolist()]])
 
     if not restored:
         record(0, "")
