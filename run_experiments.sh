@@ -12,7 +12,7 @@ DATA_SEED="${DATA_SEED:-0}"
 EVAL_SEED="${EVAL_SEED:-1}"
 POOL_SIZE="${POOL_SIZE:-1024}"
 DEVICE="${DEVICE:-cuda}"
-ROOT="${ROOT:-runs/paper_seed${SEED}}"   # 更改其他超参时使用新 ROOT
+ROOT="${ROOT:-runs/no_BOS_L2_p1_seed${SEED}}" # 更改其他超参时使用新 ROOT
 
 mkdir -p -- "$ROOT"
 # 其余超参统一取 train.py 开头配置；每组只改变 K。

@@ -1,6 +1,6 @@
 """Appendix III 的 p 阶扩展。r-point 包含预测 token，使用 r-1 个历史状态。
 
-默认返回 1..p+1 的 Mem/Gen 参考族，无 BOS。只有完整阶 Mem 是原始
+默认返回 1..p+1 的 Mem/Gen 参考族。只有完整阶 Mem 是原始
 平稳生成模型的精确 Bayes；低阶 Mem 是投影似然，Gen 是计数平滑参考。
 stationary_gen 提供完整阶 Gen 的平稳初态修正（Monte Carlo，而非闭式）。
 数学定义及精确/近似边界见 readme.md。
@@ -81,14 +81,20 @@ class BayesPredictors:
             raise ValueError("Tokens must match pool device and ordinary-state vocabulary; no BOS")
 
     @torch.no_grad()
-    def predict(self, x, orders=None, return_posteriors=False):
+    def predict(self, x, orders=None, return_posteriors=False, bos_token=False):
         """返回 {r-Gen/r-Mem: (B,N,C)}；p=1 默认仍为原来的四种。
 
         orders 默认 1..p+1；取 (1,p+1) 即一点/完整阶的四个参考。
         Mem 的 r 控制任务识别似然；识别后始终读取完整 p 阶核，不截断预测。
         Gen 的 r 控制计数窗口；历史不足 r-1 时约定输出均匀分布。
         return_posteriors=True 另返回 Mem 权重 (B,N,K)，可能占较多内存。
+        bos_token=True：输入首位为C，前p个普通状态独立均匀；完整阶Gen为精确共轭预测。
         """
+        # BOS启动：前p个普通状态独立均匀，初态不提供任务信息。
+        if bos_token:
+            if x.ndim != 2 or x.shape[1] < 2 or not (x[:, 0] == self.C).all():
+                raise ValueError("Expected BOS at position 0 and at least one ordinary token")
+            x = x[:, 1:]
         self._validate(x)
         orders = tuple(range(1, self.p+2)) if orders is None else tuple(sorted(set(orders)))
         if not orders or any(not isinstance(r, int) or not 1 <= r <= self.p+1 for r in orders):
@@ -103,7 +109,7 @@ class BayesPredictors:
             # 完整阶不缓存巨大的 log 核。
             if q < p:
                 log_tables[r] = self.A[q].flatten(1).log().T
-            initial[r] = (self.A[0].new_zeros(B, self.K) if q == 0 else
+            initial[r] = (self.A[0].new_zeros(B, self.K) if q == 0 or bos_token else
                           self.mu[min(q, N)][:, histories[min(q, N)][:, min(q, N)-1]].T.log())
         output = {f"{r}-{kind}": [] for kind in ("Gen", "Mem") for r in orders}
         posteriors = {f"{r}-Mem": [] for r in orders}
@@ -122,13 +128,16 @@ class BayesPredictors:
                      self.config.alpha if r == p+1 else self.config.intermediate_alpha)
             gen = selected + alpha
             gen_policies[r] = (gen / gen.sum(-1, keepdim=True)).to(self.pool.dtype)
+            if bos_token:
+                gen_policies[r][:, :p-1] = 1/C
         for start in range(0, N, self.config.chunk_size):
             end = min(start+self.config.chunk_size, N)
             # 各 Mem 共用真正的任务条件预测；短前缀由平稳分布边缘化。
             rows = self.A[p].permute(1, 0, 2)[histories[p][:, start:end]].double()
             rows /= rows.sum(-1, keepdim=True)
             for t in range(start, min(end, p-1)):
-                rows[:, t-start] = self.A[t+1].permute(1, 0, 2)[histories[t+1][:, t]]
+                rows[:, t-start] = (1/C if bos_token else
+                                    self.A[t+1].permute(1, 0, 2)[histories[t+1][:, t]])
             for r in orders:
                 q = r-1
                 events = histories[r][:, start:end]
@@ -140,11 +149,11 @@ class BayesPredictors:
                                  - event_rows.sum(-1).log())
                 else:
                     event_log = log_tables[r][events]
-                event_log[:, :max(0, min(end, q)-start)] = 0
+                event_log[:, :max(0, min(end, p if bos_token else q)-start)] = 0
                 transitions = log_transitions[r][:, None] + event_log.cumsum(1)
                 likelihood = transitions + initial[r][:, None]
                 # 未观测完整初始 q 元历史前，绝不能使用未来的 prefix 信息。
-                for t in range(start, min(end, q-1)):
+                for t in range(start, start if bos_token else min(end, q-1)):
                     likelihood[:, t-start] = self.mu[t+1][:, histories[t+1][:, t]].T.log()
                 post = (likelihood + self.log_prior).softmax(-1)
                 output[f"{r}-Mem"].append(torch.einsum("btk,btkc->btc", post, rows).to(self.pool.dtype))
@@ -152,8 +161,15 @@ class BayesPredictors:
                     posteriors[f"{r}-Mem"].append(post)
                 log_transitions[r] = transitions[:, -1]
         result = {name: torch.cat(parts, 1) for name, parts in output.items()}
+        if bos_token:
+            uniform = self.pool.new_full((B, 1, C), 1/C)
+            result = {name: torch.cat((uniform, policy), 1) for name, policy in result.items()}
         if return_posteriors:
-            return result, {name: torch.cat(parts, 1) for name, parts in posteriors.items()}
+            weights = {name: torch.cat(parts, 1) for name, parts in posteriors.items()}
+            if bos_token:
+                prior = self.log_prior.exp()[None, None].expand(B, 1, -1)
+                weights = {name: torch.cat((prior, value), 1) for name, value in weights.items()}
+            return result, weights
         return result
 
     @torch.no_grad()

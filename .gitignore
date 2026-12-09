@@ -1,3 +1,5 @@
 run/
 __pycache__/
 *.py[cod]
+experiments.xlsx
+*.download

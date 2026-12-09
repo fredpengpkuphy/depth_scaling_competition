@@ -28,7 +28,7 @@ COLORS = {"1-Gen": "#2c9c45", "2-Gen": "#2878b5", "3-Gen": "#159c9c",
           "4-Gen": "#6b8e23", "5-Gen": "#607d8b", "6-Gen": "#183c72",
           "1-Mem": "#e58919", "2-Mem": "#d74742", "3-Mem": "#9361ad",
           "4-Mem": "#bd6791", "5-Mem": "#99582a", "6-Mem": "#631b71"}
-NOTE = "Raw evaluation losses; step 0 omitted. Gen: count-smoothed; lower-order Mem: projected likelihood."
+NOTE = "Raw losses; step 0 omitted. Gen: count reference; lower-order Mem: projected likelihood. BOS references use uniform initialization."
 
 
 def load_runs(root):
@@ -45,8 +45,6 @@ def load_runs(root):
         losses = {key: np.array([float(r[key]) for r in rows]) for key in ("in_pool", "fresh_DT")}
         if len(steps) == 0 or (np.diff(steps) <= 0).any() or any(not np.isfinite(v).all() for v in losses.values()):
             raise ValueError(f"Invalid loss history: {loss_path}")
-        if args.get("bos_token", False):
-            raise ValueError(f"BOS reference not supported: {path.parent}")
         runs.append(dict(path=path.parent, config=config, args=args, steps=steps, losses=losses))
     return runs
 
@@ -113,6 +111,8 @@ def large_order_data(args):
 @torch.no_grad()
 def reference_levels(run):
     args = SimpleNamespace(**{**run["args"], "device": "cpu"})
+    if args.bos_token and args.C**(args.p+1) >= 100_000:
+        raise ValueError("Large-order BOS dataset reconstruction is not implemented")
     sampler, datasets = (large_order_data(args) if args.C**(args.p+1) >= 100_000 else
                          make_data(config_from_args(DataConfig, args), args))
     hashes = dict(task_pool_hash=tensor_hash(sampler.pool), ood_hash=fingerprint(datasets["fresh_DT"][0]))
@@ -127,7 +127,7 @@ def reference_levels(run):
         print(f"  {split}: {len(x)} sequences", flush=True)
         per_sequence = {}
         for i in range(0, len(x), BATCH_SIZE):
-            policies = reference.predict(x[i:i+BATCH_SIZE])
+            policies = reference.predict(x[i:i+BATCH_SIZE], bos_token=args.bos_token)
             for name, policy in policies.items():
                 loss = cross_entropy(policy, y[i:i+BATCH_SIZE], args.training_mode, reduction="none")
                 per_sequence.setdefault(name, []).append(loss.double())
@@ -155,6 +155,8 @@ def draw_panel(ax, run, split, levels, label="Model", color="#20252b"):
 
 
 def save_plot(fig, path, title):
+    path = path.parent / "figures" / path.name
+    path.parent.mkdir(parents=True, exist_ok=True)
     fig.suptitle(title, fontsize=13)
     fig.text(.5, .012, NOTE, ha="center", fontsize=8, color="#555555")
     fig.tight_layout(rect=(0, .045, 1, .95))
@@ -199,17 +201,19 @@ def main(root=ROOT, p=None):
             writer = csv.DictWriter(f, fieldnames=columns)
             writer.writeheader()
             for name, values in levels.items():
-                kind = ("count-smoothed" if name.endswith("Gen") else
+                kind = ("exact Dirichlet Bayes (BOS uniform start)" if run["args"].get("bos_token") and name == f"{run['args']['p']+1}-Gen" else
+                        "count-smoothed" if name.endswith("Gen") else
                         "exact finite-pool Bayes" if name == f"{run['args']['p']+1}-Mem" else "projected likelihood")
                 writer.writerow(dict(algorithm=name, **values, in_sequences=sizes["in_pool"],
                                      ood_sequences=sizes["fresh_DT"], definition=kind))
-        fig, axes = plt.subplots(1, 2, figsize=(12, 4.8))
-        for ax, split, title in zip(axes, ("in_pool", "fresh_DT"), ("In-pool", "OOD (fresh tasks)")):
-            draw_panel(ax, run, split, levels)
-            ax.set_title(f"{title}; {sizes[split]} sequences")
-        a = run["args"]
-        save_plot(fig, path / "loss_curve.png", f"L={a['n_layers']}, p={a['p']}, K={a['K']}, N={a['sequence_length']}, seed={a['seed']}")
-        print(f"Saved {path / 'loss_curve.png'}", flush=True)
+        if not (path / "figures" / "loss_curve.png").exists():
+            fig, axes = plt.subplots(1, 2, figsize=(12, 4.8))
+            for ax, split, title in zip(axes, ("in_pool", "fresh_DT"), ("In-pool", "OOD (fresh tasks)")):
+                draw_panel(ax, run, split, levels)
+                ax.set_title(f"{title}; {sizes[split]} sequences")
+            a = run["args"]
+            save_plot(fig, path / "loss_curve.png", f"L={a['n_layers']}, p={a['p']}, K={a['K']}, N={a['sequence_length']}, BOS={a.get('bos_token', False)}, seed={a['seed']}")
+            print(f"Saved {path / 'figures' / 'loss_curve.png'}", flush=True)
     # 每个实验组目录：上排in，下排OOD，按K并排，便于对照论文图像。
     for parent in sorted({run["path"].parent for run in runs}):
         group = sorted([r for r in runs if r["path"].parent == parent], key=lambda r:r["args"]["K"])
@@ -219,27 +223,7 @@ def main(root=ROOT, p=None):
                 draw_panel(axes[i,j], run, split, run["levels"])
                 axes[i,j].set_title(f"{'In-pool' if i==0 else 'OOD'} | K={run['args']['K']}")
         a = group[0]["args"]
-        save_plot(fig, parent / "loss_curves.png", f"L={a['n_layers']}, p={a['p']}: training dynamics and Bayes references")
-    # 相同p/K叠加不同深度；核/评估数据的一致性已通过哈希检查。
-    for p in sorted({r["args"]["p"] for r in runs}):
-        group = [r for r in runs if r["args"]["p"] == p]
-        Ks = sorted({r["args"]["K"] for r in group})
-        fig, axes = plt.subplots(2, len(Ks), figsize=(5*len(Ks), 8), squeeze=False)
-        for j, K in enumerate(Ks):
-            pair = sorted([r for r in group if r["args"]["K"] == K], key=lambda r:r["args"]["n_layers"])
-            if len({data_key(r) for r in pair}) != 1:
-                raise ValueError("Depth comparison has inconsistent data settings")
-            for i, split in enumerate(("in_pool", "fresh_DT")):
-                ax = axes[i,j]
-                first = pair[0]
-                draw_panel(ax, first, split, first["levels"], label=f"L={first['args']['n_layers']}")
-                for r in pair[1:]:
-                    positive = r["steps"]>0
-                    ax.plot(r["steps"][positive], r["losses"][split][positive], lw=1.5,
-                            color="#bf2670", label=f"L={r['args']['n_layers']}", zorder=4)
-                ax.set_title(f"{'In-pool' if i==0 else 'OOD'} | K={K}")
-                ax.legend(fontsize=7.6, ncol=2, loc="best", framealpha=.88)
-        save_plot(fig, root / f"p{p}_depth_comparison.png", f"Depth comparison, p={p}; matched task pools and evaluation data")
+        save_plot(fig, parent / "loss_curves.png", f"L={a['n_layers']}, p={a['p']}, BOS={a.get('bos_token', False)}: training dynamics and references")
 
 
 if __name__ == "__main__":

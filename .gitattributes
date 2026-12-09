@@ -1,4 +1,2 @@
 *.sh text eol=lf
-runs/paper_BOS_L10_*/**/bos_attention.csv filter=lfs diff=lfs merge=lfs -text
-runs/paper_BOS_L20_*/**/bos_attention.csv filter=lfs diff=lfs merge=lfs -text
-runs/paper_BOS_L30_*/**/bos_attention.csv filter=lfs diff=lfs merge=lfs -text
+runs/BOS_L[1-9][0-9]*/**/bos_attention.csv filter=lfs diff=lfs merge=lfs -text
